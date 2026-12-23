@@ -6,10 +6,13 @@ Outputs GitHub Actions annotations and sets step outputs.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Iterator
 
 # ── Config from env ───────────────────────────────────────────────────────────
 
@@ -38,23 +41,105 @@ def get_changed_files() -> list[Path]:
     try:
         base = os.environ.get("GITHUB_BASE_REF", "HEAD~1")
         result = subprocess.run(
-            ["git", "diff", "--name-only", f"origin/{base}...HEAD"],
-            capture_output=True, text=True, check=True
+            ["git", "diff", "--name-only", "-z", f"origin/{base}...HEAD"],
+            capture_output=True, check=True
         )
-        return [Path(f) for f in result.stdout.splitlines() if f.strip()]
+        return [Path(os.fsdecode(f)) for f in result.stdout.split(b"\0") if f]
     except Exception:
         return []
 
-def collect_files(root: Path) -> list[Path]:
+def open_directory(name: str | Path, dir_fd: int | None = None) -> int:
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+
+@contextmanager
+def open_directory_path(dir_fd: int, parts: tuple[str, ...]) -> Iterator[int]:
+    fd = os.dup(dir_fd)
+    try:
+        for part in parts:
+            child_fd = open_directory(part, fd)
+            os.close(fd)
+            fd = child_fd
+        yield fd
+    finally:
+        os.close(fd)
+
+def ignored(part: str) -> bool:
+    return part.startswith(".") or part in ("node_modules", "__pycache__", "venv", "dist", "build")
+
+def walk_files(dir_fd: int, directory: Path) -> Iterator[Path]:
+    with os.scandir(dir_fd) as entries:
+        for entry in entries:
+            if ignored(entry.name):
+                continue
+            path = directory / entry.name
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    with open_directory_path(dir_fd, (entry.name,)) as child_fd:
+                        yield from walk_files(child_fd, path)
+                elif path.suffix.lower() in CODE_EXTS and entry.is_file(follow_symlinks=False):
+                    yield path
+            except OSError:
+                continue
+
+def collect_files(root: Path, root_fd: int, scan_dir: Path) -> list[Path]:
     if CHANGED_ONLY:
-        files = get_changed_files()
-        return [root / f for f in files if (root / f).is_file()]
-    return [
-        p for p in root.rglob("*")
-        if p.is_file()
-        and p.suffix.lower() in CODE_EXTS
-        and not any(part.startswith(".") or part in ("node_modules", "__pycache__", ".venv", "venv", "dist", "build") for part in p.parts)
-    ]
+        files = []
+        for path in get_changed_files():
+            if path.is_absolute() or ".." in path.parts or not path.is_relative_to(scan_dir):
+                continue
+            path = path.relative_to(scan_dir)
+            if not path.parts:
+                continue
+            try:
+                with open_directory_path(root_fd, path.parts[:-1]) as dir_fd:
+                    if stat.S_ISREG(os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+                        files.append(path)
+            except OSError:
+                continue
+        return files
+    if any(ignored(part) for part in root.parts):
+        return []
+    return list(walk_files(root_fd, Path()))
+
+def read_scan_file(root_fd: int, path: Path) -> str:
+    with open_directory_path(root_fd, path.parts[:-1]) as dir_fd:
+        with open(
+            path.name, encoding="utf-8", errors="ignore",
+            opener=lambda name, flags: os.open(
+                name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd
+            ),
+        ) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise OSError("Not a regular scan file")
+            return source.read()
+
+def scan_files() -> Iterator[tuple[str, str]]:
+    if os.name != "posix":
+        raise SystemExit("::error::SpiderCob requires POSIX filesystem support to refuse symlinks")
+
+    workspace = Path.cwd()
+    root = workspace / SCAN_PATH
+    print("\n SpiderCob Security Scan")
+    print(f"   Mode: {SCAN_TYPE} | Fail on: {FAIL_ON} | Changed only: {CHANGED_ONLY}\n")
+    if not root.is_relative_to(workspace) or ".." in root.parts:
+        raise SystemExit("::error::Scan path must be inside the workspace")
+
+    scan_dir = root.relative_to(workspace)
+    workspace_fd = open_directory(".")
+    try:
+        with open_directory_path(workspace_fd, scan_dir.parts) as root_fd:
+            files = collect_files(root, root_fd, scan_dir)
+            print(f"   Scanning {len(files)} files in {root}")
+            for path in files:
+                try:
+                    text = read_scan_file(root_fd, path)
+                except OSError:
+                    continue
+                yield str(scan_dir / path), text
+    except OSError as exc:
+        raise SystemExit("::error::Scan path must be an accessible directory without symlinks") from exc
+    finally:
+        os.close(workspace_fd)
 
 def gh_annotation(level: str, filepath: str, line: int, message: str):
     """Print a GitHub Actions annotation."""
@@ -77,24 +162,13 @@ def main():
     code_scanner = CodeScanner() if SCAN_TYPE in ("code", "both") else None
     dlp_scanner  = DLPScanner()  if SCAN_TYPE in ("dlp",  "both") else None
 
-    root = Path(SCAN_PATH).resolve()
-    files = collect_files(root)
-
-    print(f"\n SpiderCob Security Scan")
-    print(f"   Scanning {len(files)} files in {root}")
-    print(f"   Mode: {SCAN_TYPE} | Fail on: {FAIL_ON} | Changed only: {CHANGED_ONLY}\n")
-
     all_findings: list[dict] = []
     all_compliance: set[str] = set()
     files_with_findings = 0
+    files_scanned = 0
 
-    for filepath in files:
-        rel = str(filepath.relative_to(Path.cwd()))
-        try:
-            text = filepath.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-
+    for rel, text in scan_files():
+        files_scanned += 1
         file_findings = []
 
         if code_scanner:
@@ -142,7 +216,7 @@ def main():
     compliance_str  = ", ".join(compliance_list) if compliance_list else "None"
 
     print(f"\n Scan complete")
-    print(f"   Files scanned  : {len(files)}")
+    print(f"   Files scanned  : {files_scanned}")
     print(f"   Files flagged  : {files_with_findings}")
     print(f"   Total findings : {total}")
     print(f"   Highest risk   : {highest}")
@@ -156,7 +230,7 @@ def main():
         with open(GITHUB_STEP_SUMMARY, "a") as f:
             f.write("## SpiderCob Security Scan\n\n")
             f.write(f"| | |\n|---|---|\n")
-            f.write(f"| **Files scanned** | {len(files)} |\n")
+            f.write(f"| **Files scanned** | {files_scanned} |\n")
             f.write(f"| **Findings** | {total} |\n")
             f.write(f"| **Highest risk** | {highest} |\n")
             f.write(f"| **Verdict** | {verdict} |\n")

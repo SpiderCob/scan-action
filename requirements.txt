@@ -1,0 +1,3 @@
+spidercob==0.3.0 \
+    --hash=sha256:2bf6ea7b0e064273ab0be95123e5dd495f0ceed63d4b7c0c7d2b28bc4efee1b8 \
+    --hash=sha256:6dae7893937b19a206ab1971a724cc30fab17380ff031725aeb24db41e59c3d9

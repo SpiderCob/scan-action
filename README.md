@@ -28,7 +28,9 @@ jobs:
 
 No token required. Works immediately.
 
-The action pins `spidercob` to `0.3.0`, the last release with offline code and DLP scanners. For local tests, run the install command in `action.yml`, then run `python -m unittest -v` from the repository root.
+The action pins `spidercob` to `0.3.0`, the last release with offline code and DLP scanners, and verifies the package hash on install. From the repository root, run `python -m unittest -v` to test locally; the suite installs the SDK in a fresh virtual environment.
+
+Use a Linux or macOS runner. The scan path must be inside the workspace and contain no symlinks. The scanner skips symlinked files and directories, including in changed-files-only mode.
 
 ## Inputs
 
@@ -79,4 +81,3 @@ The action pins `spidercob` to `0.3.0`, the last release with offline code and D
 
 - [SpiderCob on PyPI](https://pypi.org/project/spidercob/)
 - [SpiderCob Enterprise](https://spidercob.com) — full DLP platform with dashboard, ICAP proxy, audit trail
-
