@@ -141,11 +141,15 @@ def scan_files() -> Iterator[tuple[str, str]]:
     finally:
         os.close(workspace_fd)
 
+def escape_annotation_data(value: str) -> str:
+    return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
 def gh_annotation(level: str, filepath: str, line: int, message: str):
     """Print a GitHub Actions annotation."""
     sev_to_level = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning", "LOW": "notice"}
     ann = sev_to_level.get(level, "notice")
-    print(f"::{ann} file={filepath},line={line}::{message}")
+    path_property = escape_annotation_data(filepath).replace(":", "%3A").replace(",", "%2C")
+    print(f"::{ann} file={path_property},line={line}::{escape_annotation_data(message)}")
 
 def set_output(name: str, value: str):
     if GITHUB_OUTPUT:

@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
@@ -87,6 +89,31 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(outputs["findings_count"], "1")
         self.assertEqual(outputs["risk_level"], "MEDIUM")
         self.assertEqual(outputs["verdict"], "REVIEW")
+
+    def test_annotation_encodes_filename_without_adding_output_lines(self):
+        def prepare(root):
+            (root / "source%,\r\nfilename:.py").write_text(
+                'key = "AKIAIOSFODNN7EXAMPLE"\n', encoding="utf-8",
+            )
+
+        result, outputs = self.run_scan(prepare=prepare, SPIDERCOB_SCAN_TYPE="code")
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(outputs["findings_count"], "1")
+        annotation_lines = [line for line in result.stdout.splitlines() if "[SpiderCob]" in line]
+        self.assertEqual(len(annotation_lines), 1)
+        self.assertTrue(annotation_lines[0].startswith(
+            "::error file=source%25%2C%0D%0Afilename%3A.py,line=1::[SpiderCob] aws_access_key"
+        ))
+        self.assertNotIn("\nfilename:", result.stdout)
+
+    def test_annotation_encodes_message_as_data(self):
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            scan.gh_annotation("LOW", "test.py", 1, "finding: 10%,\r\nsecond line")
+        self.assertEqual(
+            stdout.getvalue(), "::notice file=test.py,line=1::finding: 10%25,%0D%0Asecond line\n",
+        )
 
     def test_empty_workspace_allows_default_scan(self):
         result, outputs = self.run_scan()
