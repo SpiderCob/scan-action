@@ -53,6 +53,12 @@ def event_commit(value: object) -> str:
         raise ValueError("Expected a commit SHA")
     return value
 
+def checkout_matches(commit: str) -> bool:
+    checkout = subprocess.run(
+        ["git", "rev-parse", "HEAD"], capture_output=True, check=True,
+    ).stdout.strip()
+    return checkout == commit.lower().encode("ascii")
+
 def changed_file_range() -> str:
     event_name = os.environ.get("GITHUB_EVENT_NAME")
     base_ref = os.environ.get("GITHUB_BASE_REF")
@@ -75,15 +81,11 @@ def changed_file_range() -> str:
         ):
             pr = event["pull_request"]
             base, head = event_commit(pr["base"]["sha"]), event_commit(pr["head"]["sha"])
-            if event_name == "pull_request_target":
-                checkout = subprocess.run(
-                    ["git", "rev-parse", "HEAD"], capture_output=True, check=True,
-                ).stdout.strip()
-                if checkout != head.lower().encode("ascii"):
-                    raise SystemExit(
-                        "::error::Changed-file scanning on pull_request_target requires the PR head "
-                        "to be checked out; use pull_request or scan the full checkout instead"
-                    )
+            if event_name == "pull_request_target" and not checkout_matches(head):
+                raise SystemExit(
+                    "::error::Changed-file scanning on pull_request_target requires the PR head "
+                    "to be checked out; use pull_request or scan the full checkout instead"
+                )
             return f"{base}...{head}"
         if event_name == "push" or (not event_name and ("before" in event or "after" in event)):
             before, after = event_commit(event["before"]), event_commit(event["after"])
@@ -91,6 +93,11 @@ def changed_file_range() -> str:
                 raise SystemExit(
                     "::error::Push event has no base or head commit; use changed_files_only: 'false' "
                     "to scan the full checkout"
+                )
+            if not checkout_matches(after):
+                raise SystemExit(
+                    "::error::Changed-file scanning on push requires HEAD to match the pushed commit. "
+                    "Check out the push event's after SHA or disable changed_files_only."
                 )
             return f"{before}..{after}"
     except (KeyError, TypeError, ValueError):

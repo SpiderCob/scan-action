@@ -299,7 +299,7 @@ class ScanTest(unittest.TestCase):
                     if event in ("pull_request", "pull_request_target"):
                         payload = {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
                     else:
-                        payload = {"before": base, "after": head}
+                        payload = {"before": base, "after": git(root, "rev-parse", "HEAD")}
                     (root / "event.json").write_text(json.dumps(payload), encoding="utf-8")
 
                 settings = {}
@@ -315,6 +315,27 @@ class ScanTest(unittest.TestCase):
                 self.assertIn("::error file=source/sample.py,line=1::", result.stdout)
                 self.assertEqual(outputs["findings_count"], "1")
                 self.assertEqual(outputs["verdict"], "BLOCK")
+
+    def test_push_rejects_checkout_ahead_of_event(self):
+        def prepare(root):
+            git(root, "init")
+            git(root, "commit", "--allow-empty", "-m", "Base")
+            before = git(root, "rev-parse", "HEAD")
+            sample = root / "sample.py"
+            sample.write_text('key = "AKIAIOSFODNN7EXAMPLE"\n', encoding="utf-8")
+            git(root, "add", "sample.py")
+            git(root, "commit", "-m", "Push")
+            after = git(root, "rev-parse", "HEAD")
+            sample.write_text("# removed credential\n", encoding="utf-8")
+            git(root, "commit", "-am", "Post-push change")
+            (root / "event.json").write_text(json.dumps({"before": before, "after": after}), encoding="utf-8")
+
+        result, _ = self.run_scan(
+            prepare=prepare, expect_outputs=False, SPIDERCOB_CHANGED_ONLY="true",
+            GITHUB_EVENT_NAME="push", GITHUB_EVENT_PATH="event.json",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::Changed-file scanning on push requires HEAD", result.stderr)
 
     def test_pr_target_rejects_base_checkout(self):
         def prepare(root):
