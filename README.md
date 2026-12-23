@@ -30,7 +30,7 @@ No token required. Works immediately.
 
 The action pins `spidercob` to `0.3.0`, the last release with offline code and DLP scanners, and verifies the package hash on install. From the repository root, run `python -m unittest -v` to test locally; the suite installs the SDK in a fresh virtual environment.
 
-Use a Linux or macOS runner. The scan path must be inside the workspace and contain no symlinks. The scanner skips symlinked files and directories, including in changed-files-only mode.
+Use a Linux or macOS runner. The scan path must be a relative directory inside the workspace and must not contain symlinks. The scanner skips symlinked files and directories, including in changed-files-only mode. Finding annotations show a masked preview, not the full credential or PII.
 
 ## Inputs
 
@@ -39,7 +39,7 @@ Use a Linux or macOS runner. The scan path must be inside the workspace and cont
 | `scan_type` | `both` | `code` (secrets + vulns), `dlp` (PII), or `both` |
 | `fail_on` | `HIGH` | Minimum severity to fail: `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `NONE` |
 | `scan_path` | `.` | Directory to scan |
-| `changed_files_only` | `false` | Only scan files changed in this PR |
+| `changed_files_only` | `false` | Only scan changed files; requires checkout with `fetch-depth: 0` |
 | `exclude_patterns` | `` | Comma-separated pattern IDs to skip |
 
 ## Outputs
@@ -54,11 +54,16 @@ Use a Linux or macOS runner. The scan path must be inside the workspace and cont
 
 **Scan only changed files, fail on CRITICAL only:**
 ```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
 - uses: SpiderCob/scan-action@v1
   with:
     changed_files_only: 'true'
     fail_on: CRITICAL
 ```
+
+If the required commits are unavailable, changed-file scanning fails rather than reporting a clean scan. For a new branch push with no base commit, leave `changed_files_only` disabled to scan the full checkout.
 
 **DLP only (PII detection):**
 ```yaml

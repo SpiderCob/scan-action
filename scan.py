@@ -7,7 +7,10 @@ Outputs GitHub Actions annotations and sets step outputs.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
+import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -20,7 +23,8 @@ SCAN_PATH    = os.environ.get("SPIDERCOB_SCAN_PATH", ".")
 FAIL_ON      = os.environ.get("SPIDERCOB_FAIL_ON", "HIGH").upper()
 SCAN_TYPE    = os.environ.get("SPIDERCOB_SCAN_TYPE", "both").lower()
 EXCLUDE      = [p.strip() for p in os.environ.get("SPIDERCOB_EXCLUDE", "").split(",") if p.strip()]
-CHANGED_ONLY = os.environ.get("SPIDERCOB_CHANGED_ONLY", "false").lower() == "true"
+CHANGED_ONLY_INPUT = os.environ.get("SPIDERCOB_CHANGED_ONLY", "false").lower()
+CHANGED_ONLY = CHANGED_ONLY_INPUT == "true"
 GITHUB_OUTPUT = os.environ.get("GITHUB_OUTPUT", "")
 GITHUB_STEP_SUMMARY = os.environ.get("GITHUB_STEP_SUMMARY", "")
 
@@ -36,17 +40,77 @@ CODE_EXTS = {
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def get_changed_files() -> list[Path]:
-    """Get files changed in the current PR/push via git diff."""
+def validate_inputs() -> None:
+    if SCAN_TYPE not in ("code", "dlp", "both"):
+        raise SystemExit("::error::scan_type must be code, dlp, or both")
+    if FAIL_ON not in SEVERITY_RANK:
+        raise SystemExit("::error::fail_on must be CRITICAL, HIGH, MEDIUM, LOW, or NONE")
+    if CHANGED_ONLY_INPUT not in ("true", "false"):
+        raise SystemExit("::error::changed_files_only must be true or false")
+
+def event_commit(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", value):
+        raise ValueError("Expected a commit SHA")
+    return value
+
+def changed_file_range() -> str:
+    event_name = os.environ.get("GITHUB_EVENT_NAME")
+    base_ref = os.environ.get("GITHUB_BASE_REF")
+    if base_ref and event_name != "pull_request_target":
+        return f"refs/remotes/origin/{base_ref}...HEAD"
+
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    event = {}
+    if event_path:
+        try:
+            event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+            if not isinstance(event, dict):
+                raise ValueError("Expected an event object")
+        except (OSError, ValueError):
+            raise SystemExit("::error::Cannot read the GitHub event payload for changed-file discovery") from None
+
     try:
-        base = os.environ.get("GITHUB_BASE_REF", "HEAD~1")
+        if event_name in ("pull_request", "pull_request_target") or (
+            not event_name and "pull_request" in event
+        ):
+            pr = event["pull_request"]
+            base, head = event_commit(pr["base"]["sha"]), event_commit(pr["head"]["sha"])
+            if event_name == "pull_request_target":
+                checkout = subprocess.run(
+                    ["git", "rev-parse", "HEAD"], capture_output=True, check=True,
+                ).stdout.strip()
+                if checkout != head.lower().encode("ascii"):
+                    raise SystemExit(
+                        "::error::Changed-file scanning on pull_request_target requires the PR head "
+                        "to be checked out; use pull_request or scan the full checkout instead"
+                    )
+            return f"{base}...{head}"
+        if event_name == "push" or (not event_name and ("before" in event or "after" in event)):
+            before, after = event_commit(event["before"]), event_commit(event["after"])
+            if not before.strip("0") or not after.strip("0"):
+                raise SystemExit(
+                    "::error::Push event has no base or head commit; use changed_files_only: 'false' "
+                    "to scan the full checkout"
+                )
+            return f"{before}..{after}"
+    except (KeyError, TypeError, ValueError):
+        raise SystemExit("::error::GitHub event payload is missing valid base or head commit SHAs") from None
+
+    return "HEAD~1..HEAD"
+
+def get_changed_files() -> list[Path]:
+    """Get workspace-relative files changed in the current PR/push via git diff."""
+    try:
         result = subprocess.run(
-            ["git", "diff", "--name-only", "-z", f"origin/{base}...HEAD"],
-            capture_output=True, check=True
+            ["git", "diff", "--name-only", "--relative", "-z", changed_file_range(), "--"],
+            capture_output=True, check=True,
         )
-        return [Path(os.fsdecode(f)) for f in result.stdout.split(b"\0") if f]
-    except Exception:
-        return []
+    except (OSError, subprocess.CalledProcessError):
+        raise SystemExit(
+            "::error::Cannot discover changed files with git. Check that the workspace is a Git "
+            "checkout and actions/checkout uses fetch-depth: 0 with the required refs."
+        ) from None
+    return [Path(os.fsdecode(f)) for f in result.stdout.split(b"\0") if f]
 
 def open_directory(name: str | Path, dir_fd: int | None = None) -> int:
     return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
@@ -94,8 +158,9 @@ def collect_files(root: Path, root_fd: int, scan_dir: Path) -> list[Path]:
                 with open_directory_path(root_fd, path.parts[:-1]) as dir_fd:
                     if stat.S_ISREG(os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
                         files.append(path)
-            except OSError:
-                continue
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    raise SystemExit("::error::Cannot inspect changed paths in the workspace") from None
         return files
     if any(ignored(part) for part in root.parts):
         return []
@@ -118,28 +183,37 @@ def scan_files() -> Iterator[tuple[str, str]]:
         raise SystemExit("::error::SpiderCob requires POSIX filesystem support to refuse symlinks")
 
     workspace = Path.cwd()
-    root = workspace / SCAN_PATH
-    print("\n SpiderCob Security Scan")
-    print(f"   Mode: {SCAN_TYPE} | Fail on: {FAIL_ON} | Changed only: {CHANGED_ONLY}\n")
-    if not root.is_relative_to(workspace) or ".." in root.parts:
-        raise SystemExit("::error::Scan path must be inside the workspace")
+    scan_dir = Path(SCAN_PATH)
+    if not SCAN_PATH or scan_dir.is_absolute() or ".." in scan_dir.parts:
+        raise SystemExit("::error::Scan path must be a relative directory inside the workspace")
 
-    scan_dir = root.relative_to(workspace)
+    root = workspace / scan_dir
     workspace_fd = open_directory(".")
     try:
         with open_directory_path(workspace_fd, scan_dir.parts) as root_fd:
             files = collect_files(root, root_fd, scan_dir)
-            print(f"   Scanning {len(files)} files in {root}")
+            print("\n SpiderCob Security Scan")
+            print(f"   Mode: {SCAN_TYPE} | Fail on: {FAIL_ON} | Changed only: {CHANGED_ONLY}\n")
+            print(f"   Scanning {len(files)} files")
             for path in files:
                 try:
                     text = read_scan_file(root_fd, path)
-                except OSError:
+                except OSError as exc:
+                    if CHANGED_ONLY and exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                        raise SystemExit("::error::Cannot read a changed file in the workspace") from None
                     continue
                 yield str(scan_dir / path), text
     except OSError as exc:
         raise SystemExit("::error::Scan path must be an accessible directory without symlinks") from exc
     finally:
         os.close(workspace_fd)
+
+def mask_value(value: str) -> str:
+    if not value:
+        return ""
+    if value == "****":
+        return "[redacted]"
+    return "****" if len(value) <= 8 else f"{value[:2]}****{value[-2:]}"
 
 def escape_annotation_data(value: str) -> str:
     return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
@@ -161,6 +235,7 @@ def set_output(name: str, value: str):
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
+    validate_inputs()
     from spidercob import DLPScanner, CodeScanner
 
     code_scanner = CodeScanner() if SCAN_TYPE in ("code", "both") else None
@@ -198,8 +273,9 @@ def main():
                 sev = f.get("severity", "LOW")
                 name = f.get("type", "unknown")
                 line = f.get("line", 1)
-                val  = f.get("value", "")
-                gh_annotation(sev, rel, line, f"[SpiderCob] {name} ({sev}): {val}")
+                preview = mask_value(f.get("value", ""))
+                message = f"[SpiderCob] {name} ({sev})"
+                gh_annotation(sev, rel, line, f"{message}: {preview}" if preview else message)
 
         all_findings.extend(file_findings)
 
@@ -214,7 +290,7 @@ def main():
 
     verdict = "ALLOW"
     if total > 0:
-        verdict = "BLOCK" if SEVERITY_RANK.get(highest, 0) >= SEVERITY_RANK.get(FAIL_ON, 3) else "REVIEW"
+        verdict = "BLOCK" if SEVERITY_RANK.get(highest, 0) >= SEVERITY_RANK[FAIL_ON] else "REVIEW"
 
     compliance_list = sorted(all_compliance)
     compliance_str  = ", ".join(compliance_list) if compliance_list else "None"

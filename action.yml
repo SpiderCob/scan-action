@@ -24,7 +24,7 @@ inputs:
     required: false
     default: ''
   changed_files_only:
-    description: 'Only scan files changed in this PR (true/false)'
+    description: 'Only scan changed files (true/false); requires checkout with fetch-depth: 0'
     required: false
     default: 'false'
 
