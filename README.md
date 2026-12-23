@@ -28,6 +28,8 @@ jobs:
 
 No token required. Works immediately.
 
+The action pins `spidercob` to `0.3.0`, the last release with offline code and DLP scanners. For local tests, run the install command in `action.yml`, then run `python -m unittest -v` from the repository root.
+
 ## Inputs
 
 | Input | Default | Description |
