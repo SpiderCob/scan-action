@@ -104,6 +104,18 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(outputs["risk_level"], "MEDIUM")
         self.assertEqual(outputs["verdict"], "REVIEW")
 
+    def test_fail_on_none_reports_findings_without_blocking(self):
+        for source, count, risk, verdict in (
+            ('key = "AKIAIOSFODNN7EXAMPLE"\n', "1", "CRITICAL", "REVIEW"),
+            ("# clean\n", "0", "NONE", "ALLOW"),
+        ):
+            with self.subTest(verdict=verdict):
+                result, outputs = self.run_scan(source, SPIDERCOB_SCAN_TYPE="code", SPIDERCOB_FAIL_ON="NONE")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(outputs["findings_count"], count)
+                self.assertEqual(outputs["risk_level"], risk)
+                self.assertEqual(outputs["verdict"], verdict)
+
     def test_publishing_errors_preserve_outputs_and_respect_upload_required(self):
         for required, exit_code in (("true", 1), ("false", 0)):
             with self.subTest(required=required):

@@ -12,7 +12,7 @@ inputs:
     required: false
     default: '.'
   fail_on:
-    description: 'Minimum severity to fail the check: CRITICAL, HIGH, MEDIUM, LOW, NONE'
+    description: 'Minimum severity to fail the check: CRITICAL, HIGH, MEDIUM, or LOW. Use NONE to report findings without blocking.'
     required: false
     default: 'HIGH'
   scan_type:

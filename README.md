@@ -37,7 +37,7 @@ Use a Linux or macOS runner. The scan path must be a relative directory inside t
 | Input | Default | Description |
 |---|---|---|
 | `scan_type` | `both` | `code` (secrets + vulns), `dlp` (PII), or `both` |
-| `fail_on` | `HIGH` | Minimum severity to fail: `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `NONE` |
+| `fail_on` | `HIGH` | Minimum severity to fail: `CRITICAL`, `HIGH`, `MEDIUM`, or `LOW`. Use `NONE` to report findings without blocking. |
 | `scan_path` | `.` | Directory to scan |
 | `changed_files_only` | `false` | Only scan changed files; requires checkout with `fetch-depth: 0` |
 | `exclude_patterns` | `` | Comma-separated pattern IDs to skip |

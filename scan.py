@@ -364,7 +364,9 @@ def main():
 
     verdict = "ALLOW"
     if total > 0:
-        verdict = "BLOCK" if SEVERITY_RANK.get(highest, 0) >= SEVERITY_RANK[FAIL_ON] else "REVIEW"
+        verdict = "REVIEW"
+        if FAIL_ON != "NONE" and SEVERITY_RANK[highest] >= SEVERITY_RANK[FAIL_ON]:
+            verdict = "BLOCK"
 
     compliance_list = sorted(all_compliance)
     compliance_str  = ", ".join(compliance_list) if compliance_list else "None"
@@ -403,7 +405,8 @@ def main():
         sys.exit(1)
 
     if verdict == "REVIEW":
-        print(f"::warning::SpiderCob found {total} finding(s) for review (below fail threshold '{FAIL_ON}').")
+        reason = "report-only mode" if FAIL_ON == "NONE" else f"below fail threshold '{FAIL_ON}'"
+        print(f"::warning::SpiderCob found {total} finding(s) for review ({reason}).")
 
     if not uploaded:
         sys.exit(1)
