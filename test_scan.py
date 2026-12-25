@@ -1,6 +1,6 @@
 from contextlib import redirect_stdout
 import errno
-from http.client import InvalidURL
+from http.client import InvalidURL, RemoteDisconnected
 from io import BytesIO, StringIO
 import json
 import os
@@ -563,6 +563,14 @@ class PublishRunTest(unittest.TestCase):
                 self.assertEqual(scan.publish_run([], "ALLOW"), not required)
                 self.assertIn(f"::{level}::SpiderCob run not uploaded.", self.stdout.getvalue())
                 self.assertNotIn(self.env["SPIDERCOB_API_KEY"], self.stdout.getvalue())
+
+    def test_remote_disconnect_respects_upload_required(self):
+        for required, expected, level in (("false", True, "warning"), ("true", False, "error")):
+            with self.subTest(required=required), patch.dict(os.environ, SPIDERCOB_UPLOAD_REQUIRED=required):
+                with patch.object(scan, "build_opener") as opener, redirect_stdout(StringIO()) as output:
+                    opener.return_value.open.side_effect = RemoteDisconnected("Remote end closed connection")
+                    self.assertIs(scan.publish_run([], "ALLOW"), expected)
+                    self.assertIn(f"::{level}::SpiderCob run not uploaded.", output.getvalue())
 
     def test_without_api_key_publishing_is_a_noop(self):
         del os.environ["SPIDERCOB_API_KEY"]

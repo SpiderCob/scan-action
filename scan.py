@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import errno
-from http.client import InvalidURL
+from http.client import HTTPException
 import json
 import os
 import re
@@ -302,7 +302,7 @@ def publish_run(findings: list[dict], verdict: str) -> bool:
         )
         with build_opener(_NoRedirects()).open(request, timeout=10):
             pass
-    except (InvalidURL, URLError, TimeoutError, ValueError):
+    except (HTTPException, URLError, TimeoutError, ValueError):
         return upload_error("Check the portal URL, API key, and connectivity.")
     return True
 
