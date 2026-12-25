@@ -3,9 +3,9 @@
 > **Zero setup** — no account, no API token, fully offline. Runs regex scanning locally on the GitHub runner.
 > For higher accuracy with ML-powered detection, try [SpiderCob/dlp-scan-action](https://github.com/marketplace/actions/dlp-secret-scan).
 
-Scan your code for hardcoded secrets, PII, and vulnerabilities — no signup required, no data leaves the runner.
+Scan your code for hardcoded secrets, PII, and vulnerabilities — no signup required. By default, scan results stay on the runner.
 
-- **Fully offline** — no network calls, no account needed
+- **Offline scanning** — no account needed; publishing scan results is opt-in
 - Detects 40+ secret patterns: AWS, GitHub, OpenAI, Anthropic, Stripe, Slack, Google, and more
 - Detects PII: SSN, credit cards, email addresses, phone numbers
 - Detects vulnerable code: SQL injection, command injection, XSS, path traversal, and more
@@ -41,6 +41,10 @@ Use a Linux or macOS runner. The scan path must be a relative directory inside t
 | `scan_path` | `.` | Directory to scan |
 | `changed_files_only` | `false` | Only scan changed files; requires checkout with `fetch-depth: 0` |
 | `exclude_patterns` | `` | Comma-separated pattern IDs to skip |
+| `api_url` | `` | HTTPS base URL of your SpiderCob portal; required to publish |
+| `api_key` | `` | SpiderCob organization Scan API key; pass an Actions secret to enable publishing |
+| `project_slug` | `owner--repository` | Project to publish to; the portal creates it on the first run if needed |
+| `upload_required` | `false` | Set to `true` to fail the check if publishing fails with a configured API key |
 
 ## Outputs
 
@@ -71,6 +75,26 @@ If the required commits are unavailable, changed-file scanning fails rather than
   with:
     scan_type: dlp
 ```
+
+**Publish to a SpiderCob portal:**
+
+Create a Scan API key in the portal's organization settings and save it as the
+`SPIDERCOB_API_KEY` GitHub Actions secret. Replace the action ref with a reviewed
+full commit SHA that supports publishing, and set the HTTPS portal URL.
+
+```yaml
+- uses: actions/checkout@v4
+- uses: SpiderCob/scan-action@<scan-action-commit-sha>
+  with:
+    api_url: https://your-portal.example
+    api_key: ${{ secrets.SPIDERCOB_API_KEY }}
+    upload_required: 'true'
+```
+
+The portal receives run metadata and redacted findings, not source file contents
+or raw matched values. Set `project_slug` to publish to a different project.
+Without an API key, the action skips publishing and still applies the local scan
+verdict.
 
 ## Which action should I use?
 

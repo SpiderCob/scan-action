@@ -27,6 +27,18 @@ inputs:
     description: 'Only scan changed files (true/false); requires checkout with fetch-depth: 0'
     required: false
     default: 'false'
+  api_url:
+    description: 'HTTPS base URL of your SpiderCob portal (required to publish)'
+    required: false
+  api_key:
+    description: 'SpiderCob organization API key; pass a GitHub Actions secret'
+    required: false
+  project_slug:
+    description: 'Portal project slug (defaults to owner--repository)'
+    required: false
+  upload_required:
+    description: 'Fail the check if publishing a run with a configured API key fails'
+    required: false
 
 outputs:
   findings_count:
@@ -53,4 +65,8 @@ runs:
         SPIDERCOB_SCAN_TYPE: ${{ inputs.scan_type }}
         SPIDERCOB_EXCLUDE: ${{ inputs.exclude_patterns }}
         SPIDERCOB_CHANGED_ONLY: ${{ inputs.changed_files_only }}
+        SPIDERCOB_API_URL: ${{ inputs.api_url || env.SPIDERCOB_API_URL }}
+        SPIDERCOB_API_KEY: ${{ inputs.api_key || env.SPIDERCOB_API_KEY }}
+        SPIDERCOB_PROJECT_SLUG: ${{ inputs.project_slug || env.SPIDERCOB_PROJECT_SLUG }}
+        SPIDERCOB_UPLOAD_REQUIRED: ${{ inputs.upload_required || env.SPIDERCOB_UPLOAD_REQUIRED }}
       run: python ${{ github.action_path }}/scan.py

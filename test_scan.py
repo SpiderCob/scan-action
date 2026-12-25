@@ -1,6 +1,7 @@
 from contextlib import redirect_stdout
 import errno
-from io import StringIO
+from http.client import InvalidURL
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,8 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import URLError
+from urllib.request import HTTPSHandler
 import venv
 
 import scan
@@ -100,6 +103,16 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(outputs["findings_count"], "1")
         self.assertEqual(outputs["risk_level"], "MEDIUM")
         self.assertEqual(outputs["verdict"], "REVIEW")
+
+    def test_publishing_errors_preserve_outputs_and_respect_upload_required(self):
+        for required, exit_code in (("true", 1), ("false", 0)):
+            with self.subTest(required=required):
+                result, outputs = self.run_scan(
+                    "# clean\n", SPIDERCOB_API_KEY="test-key",
+                    SPIDERCOB_API_URL="http://portal.example", SPIDERCOB_UPLOAD_REQUIRED=required,
+                )
+                self.assertEqual(result.returncode, exit_code, result.stderr)
+                self.assertEqual(outputs["verdict"], "ALLOW")
 
     def test_findings_have_only_masked_previews(self):
         access_key = "AKIAIOSFODNN7EXAMPLE"
@@ -460,3 +473,113 @@ class ScanTest(unittest.TestCase):
                         scan.read_scan_file(root_fd, path)
             finally:
                 os.close(root_fd)
+
+
+class PublishRunTest(unittest.TestCase):
+    def setUp(self):
+        self.env = {
+            "SPIDERCOB_API_URL": "https://portal.example/",
+            "SPIDERCOB_API_KEY": "test-key",
+            "GITHUB_REPOSITORY": "owner/repository",
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "GITHUB_JOB": "scan",
+            "GITHUB_SHA": "a" * 40,
+            "GITHUB_REF_NAME": "main",
+        }
+        environment = patch.dict(os.environ, self.env, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.stdout = StringIO()
+        output = redirect_stdout(self.stdout)
+        output.__enter__()
+        self.addCleanup(output.__exit__, None, None, None)
+
+    def test_publishes_redacted_findings(self):
+        raw_value = "sensitive-test-value"
+        findings = [{"type": "secret", "severity": "HIGH", "_file": "src/sample.py", "line": 3, "value": raw_value}]
+        with patch.object(scan, "build_opener") as opener:
+            self.assertTrue(scan.publish_run(findings, "BLOCK"))
+
+        request = opener.return_value.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://portal.example/api/v1/scan/runs")
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("X-api-key"), self.env["SPIDERCOB_API_KEY"])
+        self.assertEqual(request.get_header("Content-type"), "application/json")
+        self.assertNotIn(raw_value.encode(), request.data)
+        self.assertEqual(json.loads(request.data), {
+            "project_slug": "owner--repository",
+            "run_id": "123-2-scan",
+            "source": "github_action",
+            "commit_sha": self.env["GITHUB_SHA"],
+            "ref": "main",
+            "status": "failed",
+            "findings": [{
+                "rule_id": "secret", "severity": "HIGH", "file_path": "src/sample.py",
+                "line_number": 3, "message": "SpiderCob detected secret", "redacted_snippet": "[REDACTED]",
+            }],
+        })
+
+    def test_publishes_empty_runs_with_project_override_and_distinct_job_ids(self):
+        os.environ["SPIDERCOB_PROJECT_SLUG"] = "existing-project"
+        with patch.object(scan, "build_opener") as opener:
+            self.assertTrue(scan.publish_run([], "ALLOW"))
+            os.environ["GITHUB_JOB"] = "other-scan"
+            self.assertTrue(scan.publish_run([], "ALLOW"))
+
+        payloads = [json.loads(call.args[0].data) for call in opener.return_value.open.call_args_list]
+        self.assertEqual([p["run_id"] for p in payloads], ["123-2-scan", "123-2-other-scan"])
+        for payload in payloads:
+            self.assertEqual(payload["project_slug"], "existing-project")
+            self.assertEqual(payload["status"], "passed")
+            self.assertEqual(payload["findings"], [])
+
+    def test_rejects_invalid_portal_urls_before_request(self):
+        os.environ["SPIDERCOB_UPLOAD_REQUIRED"] = "true"
+        for url in (
+            "http://portal.example", "https://[invalid", "https://@portal.example",
+            "https://portal.example:bad", "https://portal.example?query=1",
+            "https://portal.example#fragment", "",
+        ):
+            with self.subTest(url=url), patch.dict(os.environ, SPIDERCOB_API_URL=url):
+                with patch.object(scan, "build_opener") as opener:
+                    self.assertFalse(scan.publish_run([], "ALLOW"))
+                    opener.assert_not_called()
+
+    def test_missing_git_metadata_prevents_request(self):
+        os.environ["SPIDERCOB_UPLOAD_REQUIRED"] = "true"
+        for field in ("GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_REF_NAME"):
+            with self.subTest(field=field), patch.dict(os.environ, {field: ""}):
+                with patch.object(scan, "build_opener") as opener:
+                    self.assertFalse(scan.publish_run([], "ALLOW"))
+                    opener.assert_not_called()
+        self.assertIn("Project slug, Git commit, and ref are required.", self.stdout.getvalue())
+
+    def test_upload_required_controls_network_error_without_leaking_details(self):
+        for required, level, error in ((True, "error", URLError), (False, "warning", InvalidURL)):
+            with self.subTest(required=required), patch.object(scan, "build_opener") as opener:
+                os.environ["SPIDERCOB_UPLOAD_REQUIRED"] = str(required).lower()
+                opener.return_value.open.side_effect = error(self.env["SPIDERCOB_API_KEY"])
+                self.assertEqual(scan.publish_run([], "ALLOW"), not required)
+                self.assertIn(f"::{level}::SpiderCob run not uploaded.", self.stdout.getvalue())
+                self.assertNotIn(self.env["SPIDERCOB_API_KEY"], self.stdout.getvalue())
+
+    def test_without_api_key_publishing_is_a_noop(self):
+        del os.environ["SPIDERCOB_API_KEY"]
+        os.environ["SPIDERCOB_UPLOAD_REQUIRED"] = "true"
+        with patch.object(scan, "build_opener") as opener:
+            self.assertTrue(scan.publish_run([], "ALLOW"))
+            opener.assert_not_called()
+        self.assertEqual(self.stdout.getvalue(), "")
+
+    def test_does_not_follow_redirects(self):
+        def redirect_response(handler, request):
+            return handler.parent.error(
+                "http", request, BytesIO(), 302, "Found", {"location": "https://other.example"},
+            )
+
+        os.environ["SPIDERCOB_UPLOAD_REQUIRED"] = "true"
+        with patch.object(HTTPSHandler, "https_open", autospec=True, side_effect=redirect_response) as transport:
+            self.assertFalse(scan.publish_run([], "ALLOW"))
+            transport.assert_called_once()
+        self.assertIn("::error::SpiderCob run not uploaded.", self.stdout.getvalue())
