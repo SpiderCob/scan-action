@@ -157,7 +157,7 @@ def walk_files(dir_fd: int, directory: Path) -> Iterator[Path]:
             except OSError:
                 continue
 
-def collect_files(root: Path, root_fd: int, scan_dir: Path) -> list[Path]:
+def collect_files(root_fd: int, scan_dir: Path) -> list[Path]:
     if CHANGED_ONLY:
         files = []
         for path in get_changed_files():
@@ -174,8 +174,6 @@ def collect_files(root: Path, root_fd: int, scan_dir: Path) -> list[Path]:
                 if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
                     raise SystemExit("::error::Cannot inspect changed paths in the workspace") from None
         return files
-    if any(ignored(part) for part in root.parts):
-        return []
     return list(walk_files(root_fd, Path()))
 
 def read_scan_file(root_fd: int, path: Path) -> str:
@@ -194,16 +192,14 @@ def scan_files() -> Iterator[tuple[str, str]]:
     if os.name != "posix":
         raise SystemExit("::error::SpiderCob requires POSIX filesystem support to refuse symlinks")
 
-    workspace = Path.cwd()
     scan_dir = Path(SCAN_PATH)
     if not SCAN_PATH or scan_dir.is_absolute() or ".." in scan_dir.parts:
         raise SystemExit("::error::Scan path must be a relative directory inside the workspace")
 
-    root = workspace / scan_dir
     workspace_fd = open_directory(".")
     try:
         with open_directory_path(workspace_fd, scan_dir.parts) as root_fd:
-            files = collect_files(root, root_fd, scan_dir)
+            files = collect_files(root_fd, scan_dir)
             print("\n SpiderCob Security Scan")
             print(f"   Mode: {SCAN_TYPE} | Fail on: {FAIL_ON} | Changed only: {CHANGED_ONLY}\n")
             print(f"   Scanning {len(files)} files")

@@ -30,7 +30,7 @@ No token required. Works immediately.
 
 The action pins `spidercob` to `0.3.0`, the last release with offline code and DLP scanners, and verifies the package hash on install. From the repository root, run `python -m unittest -v` to test locally; the suite installs the SDK in a fresh virtual environment.
 
-Use a Linux or macOS runner. The scan path must be a relative directory inside the workspace and must not contain symlinks. The scanner skips symlinked files and directories, including in changed-files-only mode. Finding annotations show a masked preview, not the full credential or PII.
+Use a Linux or macOS runner. The scan path must be a relative directory inside the workspace and must not contain symlinks. A directory named in `scan_path` is scanned even if it is hidden or normally ignored (such as `.github` or `dist`); hidden entries, `node_modules`, `__pycache__`, `venv`, `dist`, and `build` found beneath it are skipped during full scans. The scanner skips symlinked files and directories, including in changed-files-only mode. Finding annotations show a masked preview, not the full credential or PII.
 
 ## Inputs
 
