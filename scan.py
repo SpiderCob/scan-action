@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import errno
+from http.client import HTTPException
 import json
 import os
 import re
@@ -16,6 +17,10 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Iterator
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import uuid4
 
 # ── Config from env ───────────────────────────────────────────────────────────
 
@@ -239,6 +244,68 @@ def set_output(name: str, value: str):
     else:
         print(f"::set-output name={name}::{value}")
 
+class _NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def publish_run(findings: list[dict], verdict: str) -> bool:
+    api_key = os.environ.get("SPIDERCOB_API_KEY")
+    if not api_key:
+        return True
+
+    api_url = os.environ.get("SPIDERCOB_API_URL", "").rstrip("/")
+    repository = os.environ.get("GITHUB_REPOSITORY", "")
+    github_run_id = os.environ.get("GITHUB_RUN_ID")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+    job = os.environ.get("GITHUB_JOB")
+    run_id = "-".join(part for part in (github_run_id, attempt, job) if part) if github_run_id else uuid4().hex
+    payload = {
+        "project_slug": os.environ.get("SPIDERCOB_PROJECT_SLUG") or repository.replace("/", "--"),
+        "run_id": run_id,
+        "source": "github_action",
+        "commit_sha": os.environ.get("GITHUB_SHA"),
+        "ref": os.environ.get("GITHUB_REF_NAME") or os.environ.get("GITHUB_REF"),
+        "status": "failed" if verdict == "BLOCK" else "passed",
+        "findings": [
+            {
+                "rule_id": f.get("type", "unknown"),
+                "severity": f.get("severity", "LOW"),
+                "file_path": f["_file"],
+                "line_number": f.get("line", 1),
+                "message": f"SpiderCob detected {f.get('type', 'unknown')}",
+                "redacted_snippet": "[REDACTED]" if f.get("value") else None,
+            }
+            for f in findings
+        ],
+    }
+
+    def upload_error(message: str) -> bool:
+        required = os.environ.get("SPIDERCOB_UPLOAD_REQUIRED", "").lower() == "true"
+        level = "error" if required else "warning"
+        print(f"::{level}::SpiderCob run not uploaded. {message}")
+        return not required
+
+    try:
+        url = urlsplit(api_url)
+        if (
+            url.scheme != "https" or not url.hostname or url.port == 0
+            or url.username is not None or url.query or url.fragment
+        ):
+            return upload_error("Set SPIDERCOB_API_URL to the portal's HTTPS base URL.")
+        if not all(payload[field] for field in ("project_slug", "commit_sha", "ref")):
+            return upload_error("Project slug, Git commit, and ref are required.")
+        request = Request(
+            f"{api_url}/api/v1/scan/runs",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "X-API-Key": api_key},
+            method="POST",
+        )
+        with build_opener(_NoRedirects()).open(request, timeout=10):
+            pass
+    except (HTTPException, URLError, TimeoutError, ValueError):
+        return upload_error("Check the portal URL, API key, and connectivity.")
+    return True
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
@@ -297,7 +364,9 @@ def main():
 
     verdict = "ALLOW"
     if total > 0:
-        verdict = "BLOCK" if SEVERITY_RANK.get(highest, 0) >= SEVERITY_RANK[FAIL_ON] else "REVIEW"
+        verdict = "REVIEW"
+        if FAIL_ON != "NONE" and SEVERITY_RANK[highest] >= SEVERITY_RANK[FAIL_ON]:
+            verdict = "BLOCK"
 
     compliance_list = sorted(all_compliance)
     compliance_str  = ", ".join(compliance_list) if compliance_list else "None"
@@ -330,12 +399,17 @@ def main():
     set_output("verdict", verdict)
     set_output("compliance_alerts", compliance_str)
 
+    uploaded = publish_run(all_findings, verdict)
     if verdict == "BLOCK":
         print(f"::error::SpiderCob blocked: {total} finding(s) at {highest} severity. Review annotations above.")
         sys.exit(1)
 
     if verdict == "REVIEW":
-        print(f"::warning::SpiderCob found {total} finding(s) for review (below fail threshold '{FAIL_ON}').")
+        reason = "report-only mode" if FAIL_ON == "NONE" else f"below fail threshold '{FAIL_ON}'"
+        print(f"::warning::SpiderCob found {total} finding(s) for review ({reason}).")
+
+    if not uploaded:
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
