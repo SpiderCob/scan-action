@@ -264,6 +264,69 @@ class ScanTest(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("::error::Scan path must be", result.stderr)
 
+    @unittest.skipIf(os.geteuid() == 0, "root can read files regardless of permissions")
+    def test_unreadable_paths_fail_with_incomplete_coverage_and_no_outputs(self):
+        for unreadable, scan_path in (
+            ("read-case/app.py", "read-case"),
+            ("read-case/nested/app.py", "."),
+            ("read-case/nested", "read-case"),
+            ("read-case", "read-case"),
+            ("read-case", "read-case/nested"),
+        ):
+            with self.subTest(unreadable=unreadable, scan_path=scan_path):
+                def prepare(root):
+                    (root / "read-case" / "nested").mkdir(parents=True)
+                    for name in ("app.py", "nested/app.py", "clean.py"):
+                        (root / "read-case" / name).write_text('print("hello")\n', encoding="utf-8")
+                    (root / unreadable).chmod(0)
+                    self.addCleanup(lambda path=root / unreadable: path.exists() and path.chmod(0o700))
+
+                result, _ = self.run_scan(
+                    prepare=prepare, expect_outputs=False, SPIDERCOB_SCAN_PATH=scan_path,
+                )
+                named = scan_path if scan_path.startswith(unreadable) else unreadable
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f": {named}. Scan coverage is incomplete", result.stderr)
+                self.assertNotIn("Verdict", result.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read files regardless of permissions")
+    def test_unreadable_changed_file_is_named(self):
+        def prepare(root):
+            git(root, "init")
+            git(root, "commit", "--allow-empty", "-m", "Base")
+            (root / "app.py").write_text('print("hello")\n', encoding="utf-8")
+            git(root, "add", "app.py")
+            git(root, "commit", "-m", "Change")
+            (root / "app.py").chmod(0)
+
+        result, _ = self.run_scan(prepare=prepare, expect_outputs=False, SPIDERCOB_CHANGED_ONLY="true")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::Cannot read a changed file: app.py. Scan coverage is incomplete", result.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read files regardless of permissions")
+    def test_unreadable_entries_outside_coverage_are_ignored(self):
+        def prepare(root):
+            for name in (".hidden.py", "image.bin"):
+                (root / name).write_text("content", encoding="utf-8")
+                (root / name).chmod(0)
+
+        result, outputs = self.run_scan("# regular file\n", prepare=prepare)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(outputs["verdict"], "ALLOW")
+
+    def test_readable_clean_file_and_empty_directory_pass(self):
+        for source, count in (('print("hello")\n', 1), (None, 0)):
+            with self.subTest(count=count):
+                def prepare(root):
+                    (root / "read-case").mkdir()
+                    if source:
+                        (root / "read-case" / "app.py").write_text(source, encoding="utf-8")
+
+                result, outputs = self.run_scan(prepare=prepare, SPIDERCOB_SCAN_PATH="read-case")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"Scanning {count} files", result.stdout)
+                self.assertEqual(outputs["verdict"], "ALLOW")
+
     def test_refuses_invalid_scan_root(self):
         def prepare(root):
             (root / "source").mkdir()
