@@ -142,6 +142,17 @@ def open_directory_path(dir_fd: int, parts: tuple[str, ...]) -> Iterator[int]:
 def ignored(part: str) -> bool:
     return part.startswith(".") or part in ("node_modules", "__pycache__", "venv", "dist", "build")
 
+class UnreadableEntry(Exception):
+    def __init__(self, path: Path):
+        super().__init__(path)
+        self.path = path
+
+def incomplete_coverage(problem: str, path: Path) -> SystemExit:
+    return SystemExit(
+        f"::error::{problem}: {escape_annotation_data(str(path))}. Scan coverage is incomplete, so no "
+        "verdict was produced. Check its permissions and rerun."
+    )
+
 def walk_files(dir_fd: int, directory: Path) -> Iterator[Path]:
     with os.scandir(dir_fd) as entries:
         for entry in entries:
@@ -154,10 +165,10 @@ def walk_files(dir_fd: int, directory: Path) -> Iterator[Path]:
                         yield from walk_files(child_fd, path)
                 elif path.suffix.lower() in CODE_EXTS and entry.is_file(follow_symlinks=False):
                     yield path
-            except OSError:
-                continue
+            except OSError as exc:
+                raise UnreadableEntry(path) from exc
 
-def collect_files(root: Path, root_fd: int, scan_dir: Path) -> list[Path]:
+def collect_files(root_fd: int, scan_dir: Path) -> list[Path]:
     if CHANGED_ONLY:
         files = []
         for path in get_changed_files():
@@ -172,11 +183,12 @@ def collect_files(root: Path, root_fd: int, scan_dir: Path) -> list[Path]:
                         files.append(path)
             except OSError as exc:
                 if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
-                    raise SystemExit("::error::Cannot inspect changed paths in the workspace") from None
+                    raise incomplete_coverage("Cannot inspect changed paths", scan_dir / path) from None
         return files
-    if any(ignored(part) for part in root.parts):
-        return []
-    return list(walk_files(root_fd, Path()))
+    try:
+        return list(walk_files(root_fd, Path()))
+    except UnreadableEntry as exc:
+        raise incomplete_coverage("Cannot read a discovered path", scan_dir / exc.path) from None
 
 def read_scan_file(root_fd: int, path: Path) -> str:
     with open_directory_path(root_fd, path.parts[:-1]) as dir_fd:
@@ -194,16 +206,14 @@ def scan_files() -> Iterator[tuple[str, str]]:
     if os.name != "posix":
         raise SystemExit("::error::SpiderCob requires POSIX filesystem support to refuse symlinks")
 
-    workspace = Path.cwd()
     scan_dir = Path(SCAN_PATH)
     if not SCAN_PATH or scan_dir.is_absolute() or ".." in scan_dir.parts:
         raise SystemExit("::error::Scan path must be a relative directory inside the workspace")
 
-    root = workspace / scan_dir
     workspace_fd = open_directory(".")
     try:
         with open_directory_path(workspace_fd, scan_dir.parts) as root_fd:
-            files = collect_files(root, root_fd, scan_dir)
+            files = collect_files(root_fd, scan_dir)
             print("\n SpiderCob Security Scan")
             print(f"   Mode: {SCAN_TYPE} | Fail on: {FAIL_ON} | Changed only: {CHANGED_ONLY}\n")
             print(f"   Scanning {len(files)} files")
@@ -211,10 +221,13 @@ def scan_files() -> Iterator[tuple[str, str]]:
                 try:
                     text = read_scan_file(root_fd, path)
                 except OSError as exc:
-                    if CHANGED_ONLY and exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
-                        raise SystemExit("::error::Cannot read a changed file in the workspace") from None
-                    continue
+                    if CHANGED_ONLY and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                        continue
+                    problem = "Cannot read a changed file" if CHANGED_ONLY else "Cannot read a discovered file"
+                    raise incomplete_coverage(problem, scan_dir / path) from None
                 yield str(scan_dir / path), text
+    except PermissionError:
+        raise incomplete_coverage("Cannot read the scan path", scan_dir) from None
     except OSError as exc:
         raise SystemExit("::error::Scan path must be an accessible directory without symlinks") from exc
     finally:
